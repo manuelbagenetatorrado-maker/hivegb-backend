@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { usePartySocket } from "partysocket/react";
 import React, { useState, useRef } from "react";
-
+// HiveGB video preview test
 function App() {
   const [status, setStatus] = useState("Press Start to connect");
   const [active, setActive] = useState(false);

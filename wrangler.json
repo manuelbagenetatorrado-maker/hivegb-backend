@@ -2,6 +2,16 @@
   "compatibility_date": "2025-10-08",
   "main": "src/server/index.ts",
   "name": "hivegb-backend",
+  "previews": {
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "Chat",
+        "class_name": "Chat"
+      }
+    ]
+  }
+},
   "migrations": [
     {
       "new_sqlite_classes": ["Chat"],

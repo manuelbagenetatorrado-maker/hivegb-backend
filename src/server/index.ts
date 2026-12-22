@@ -1,3 +1,4 @@
+
 import {
   type Connection,
   Server,
@@ -5,75 +6,143 @@ import {
   routePartykitRequest,
 } from "partyserver";
 
-import type { ChatMessage, Message } from "../shared";
-
 export class Chat extends Server<Env> {
-  static options = { hibernate: true };
+  static options = { hibernate: false };
 
-  messages = [] as ChatMessage[];
+  waiting = new Set<string>();
+  partners = new Map<string, string>();
+  sessions = new Map<string, string>();
 
-  broadcastMessage(message: Message, exclude?: string[]) {
-    this.broadcast(JSON.stringify(message), exclude);
-  }
-
-  onStart() {
-    // this is where you can initialize things that need to be done before the server starts
-    // for example, load previous messages from a database or a service
-
-    // create the messages table if it doesn't exist
-    this.ctx.storage.sql.exec(
-      `CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, user TEXT, role TEXT, content TEXT)`,
-    );
-
-    // load the messages from the database
-    this.messages = this.ctx.storage.sql
-      .exec(`SELECT * FROM messages`)
-      .toArray() as ChatMessage[];
+  sendTo(id: string, data: object) {
+    this.getConnection(id)?.send(JSON.stringify(data));
   }
 
   onConnect(connection: Connection) {
-    connection.send(
-      JSON.stringify({
-        type: "all",
-        messages: this.messages,
-      } satisfies Message),
-    );
+    connection.send(JSON.stringify({
+      type: "ready"
+    }));
   }
 
-  saveMessage(message: ChatMessage) {
-    // check if the message already exists
-    const existingMessage = this.messages.find((m) => m.id === message.id);
-    if (existingMessage) {
-      this.messages = this.messages.map((m) => {
-        if (m.id === message.id) {
-          return message;
-        }
-        return m;
+  disconnect(id: string) {
+    this.waiting.delete(id);
+
+    const partner = this.partners.get(id);
+
+    this.partners.delete(id);
+    this.sessions.delete(id);
+
+    if (partner) {
+      this.partners.delete(partner);
+      this.sessions.delete(partner);
+
+      this.sendTo(partner, {
+        type: "partner-left"
       });
-    } else {
-      this.messages.push(message);
     }
-
-    this.ctx.storage.sql.exec(
-      `INSERT INTO messages (id, user, role, content) VALUES ('${
-        message.id
-      }', '${message.user}', '${message.role}', ${JSON.stringify(
-        message.content,
-      )}) ON CONFLICT (id) DO UPDATE SET content = ${JSON.stringify(
-        message.content,
-      )}`,
-    );
   }
 
-  onMessage(connection: Connection, message: WSMessage) {
-    // let's broadcast the raw message to everyone else
-    this.broadcast(message);
+  findPartner(connection: Connection) {
+    const id = connection.id;
 
-    // let's update our local messages store
-    const parsed = JSON.parse(message as string) as Message;
-    if (parsed.type === "add" || parsed.type === "update") {
-      this.saveMessage(parsed);
+    this.disconnect(id);
+
+    for (const other of this.waiting) {
+      if (other === id) continue;
+
+      this.waiting.delete(other);
+
+      if (!this.getConnection(other)) continue;
+
+      const session = crypto.randomUUID();
+
+      this.partners.set(id, other);
+      this.partners.set(other, id);
+
+      this.sessions.set(id, session);
+      this.sessions.set(other, session);
+
+      this.sendTo(other, {
+        type: "matched",
+        session,
+        initiator: false
+      });
+
+      this.sendTo(id, {
+        type: "matched",
+        session,
+        initiator: true
+      });
+
+      return;
     }
+
+    this.waiting.add(id);
+
+    this.sendTo(id, {
+      type: "waiting"
+    });
+  }
+
+  onMessage(connection: Connection, raw: WSMessage) {
+    if (typeof raw !== "string") return;
+    if (raw.length > 65536) return;
+
+    let data;
+
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (!data || typeof data !== "object") return;
+
+    const id = connection.id;
+
+    switch (data.type) {
+      case "start":
+      case "next":
+        this.findPartner(connection);
+        break;
+
+      case "stop":
+        this.disconnect(id);
+        this.sendTo(id, { type: "stopped" });
+        break;
+
+      case "offer":
+      case "answer":
+      case "candidate":
+      case "chat": {
+        const partner = this.partners.get(id);
+        const session = this.sessions.get(id);
+
+        if (!partner || !session) return;
+        if (data.session !== session) return;
+
+        if (data.type === "chat") {
+          if (typeof data.content !== "string") return;
+          if (data.content.length > 2000) return;
+        }
+
+        this.sendTo(partner, {
+          type: data.type,
+          session,
+          signal: data.signal,
+          content: data.content
+        });
+
+        break;
+      }
+    }
+  }
+
+  onClose(connection: Connection) {
+    this.disconnect(connection.id);
+  }
+
+  onError(connection: Connection) {
+    this.disconnect(connection.id);
   }
 }
 
